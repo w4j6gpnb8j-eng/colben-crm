@@ -1,0 +1,15 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Zugriff nur für colben.media@gmail.com und Plus-Varianten (colben.media+name@gmail.com).
+    // Neue Nutzer können sich NICHT selbst registrieren – nur in der Firebase Console anlegen.
+    function isTeam() {
+      return request.auth != null
+        && request.auth.token.email is string
+        && request.auth.token.email.matches('colben[.]media([+][a-z0-9]+)?@gmail[.]com');
+    }
+    match /leads/{id} { allow read, write: if isTeam(); }
+    match /calls/{id} { allow read, create: if isTeam(); allow update, delete: if false; }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
