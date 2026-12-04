@@ -1,12 +1,12 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, setPersistence, browserLocalPersistence } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import { getFirestore, collection, doc, onSnapshot, addDoc, updateDoc, writeBatch } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
-import { firebaseConfig, TEAM, PACKAGES, DAILY_GOAL, INTEREST_REASONS, NO_INTEREST_REASONS, EMAIL_TEMPLATES, SENDER_NAME } from "./config.js?v=20261204180906";
-import * as G from "./gmail.js?v=20261204180906";
+import { firebaseConfig, TEAM, PACKAGES, DAILY_GOAL, INTEREST_REASONS, NO_INTEREST_REASONS, EMAIL_TEMPLATES, SENDER_NAME } from "./config.js?v=20261204223835";
+import * as G from "./gmail.js?v=20261204223835";
 import {
   STATUS, DAY, MISSES_FOR_CALLBACK, startOfDay, telHref, cleanPhone, autoHotReason, isHot, isCallbackDue, nextStep, sortLeads, filterLeads,
   kpis, reasonStats, applyCallResult, isReplied, fmtDate, fmtDateTime, fmtDur, IMPORT_FIELDS, mapColumns, rowsToLeads
-} from "./logic.js?v=20261204180906";
+} from "./logic.js?v=20261204223835";
 
 const fb = initializeApp(firebaseConfig);
 const auth = getAuth(fb);
@@ -18,7 +18,7 @@ const S = {
   user: null, leads: [], calls: [], online: true,
   view: "dashboard", filter: "alle", search: "", scope: "me", limit: 150,
   active: loadActive(), flashId: null, importData: null,
-  mail: { unread: 0, msgs: [], err: "" }
+  mail: { unread: 0, msgs: [], err: "" }, calWeek: 0
 };
 let unsubs = [];
 
@@ -119,7 +119,7 @@ function render() {
   // Fokus im Suchfeld erhalten
   const fe = document.activeElement, fid = fe?.id, sel = fid && fe.selectionStart;
   const y = window.scrollY;
-  const view = S.view === "pipeline" ? viewPipeline() : S.view === "import" ? viewImport() : viewDashboard();
+  const view = S.view === "pipeline" ? viewPipeline() : S.view === "import" ? viewImport() : S.view === "kalender" ? viewCalendar() : viewDashboard();
   $app.innerHTML = header() + `<main class="wrap">${view}</main>`;
   if (fid) { const el = document.getElementById(fid); if (el) { el.focus(); try { el.setSelectionRange(sel, sel); } catch {} } }
   window.scrollTo(0, y);
@@ -129,7 +129,8 @@ function render() {
 
 function header() {
   const offers = S.leads.filter(l => l.status === "interesse" || l.status === "angebot").length;
-  const nav = [["dashboard", "Dashboard"], ["pipeline", `Angebote &amp; Gründe ${offers ? `<span class="count">${offers}</span>` : ""}`], ["import", "Import"]];
+  const todayCnt = calItems(startOfDay(now()), startOfDay(now()) + DAY).length;
+  const nav = [["dashboard", "Dashboard"], ["kalender", `📅 Kalender ${todayCnt ? `<span class="count">${todayCnt}</span>` : ""}`], ["pipeline", `Angebote &amp; Gründe ${offers ? `<span class="count">${offers}</span>` : ""}`], ["import", "Import"]];
   return `
   <header class="top">
     <div class="brand">${LOGO(36)}<span>Colben</span><b style="margin-left:-10px">Media</b><span class="badge-crm">CRM</span></div>
@@ -448,6 +449,7 @@ function openCallModal() {
           : `${missNo}× nicht erreicht → bleibt einfach in der Lead-Liste. Rückruf-Termin festlegen? <span style="font-weight:500;color:#5B6478">(optional)</span>`}</span>
           <input class="in" id="followUpNR" type="datetime-local" value="${missNo >= MISSES_FOR_CALLBACK ? toLocalInput(tomorrow10, true) : ""}">${quickChips("followUpNR", true)}</label>
         <label class="lbl">Notiz<textarea class="in" id="notes" rows="2" style="resize:vertical" placeholder="Was war los?"></textarea></label>
+        ${G.gmailConfigured() ? calCheckbox("calAfter") : ""}
         ${G.gmailConfigured() ? `<label data-show="mailafter" style="display:flex;gap:8px;align-items:center;font-size:14px;font-weight:600"><input type="checkbox" id="mailAfter" style="width:18px;height:18px;accent-color:#1D4ED8"> ✉️ Danach direkt Mail schreiben (Angebot/Entwurf)</label>` : ""}
       </div>
       <div class="dfoot">
@@ -523,6 +525,7 @@ function updateCM() {
   q("[data-show=interesse]").hidden = CM.outcome !== "interesse";
   q("[data-show=pkg]").hidden = CM.outcome === "kein_interesse";
   const ma = q("[data-show=mailafter]"); if (ma) ma.hidden = !reached || CM.outcome === "kein_interesse";
+  const ca = q("[data-show=calafter]"); if (ca) ca.hidden = !chosen || CM.reached === "falsche_nummer";
   q("#followLabel").textContent = CM.outcome === "rueckruf" ? "Rückruf-Termin *" : CM.outcome === "kein_interesse" ? "Später nochmal probieren? (optional)" : "Folgetermin (Anruf, optional)";
   const neg = CM.outcome === "kein_interesse";
   const base = neg ? NO_INTEREST_REASONS : INTEREST_REASONS;
@@ -559,6 +562,9 @@ async function saveCall(next) {
     await addDoc(collection(db, "calls"), call);
     await updateDoc(doc(db, "leads", l.id), update);
   } catch (e) { btns.forEach(b => b.disabled = false); return fail(e); }
+  if (document.getElementById("calAfter")?.checked && G.calendarConnected()) {
+    syncCalendar({ ...l, ...update }).catch(e => toast("Kalender: " + e.message));
+  }
   // nächsten Lead aus aktueller Liste bestimmen (vor dem Speichern-Stand)
   const t = now();
   const list = sortLeads(filterLeads(S.leads, S.filter, S.search, t), t).filter(x => x.id !== l.id && telHref(x.phone) && !lockedByOther(x));
@@ -631,6 +637,7 @@ function openDetail(id) {
         <label class="lbl">Paket<select class="in" id="d_package"><option value="">–</option>${PACKAGES.map(p => `<option value="${p.id}" ${l.package === p.id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select></label>
         <label class="lbl">Heiß, weil … (leer = nicht heiß)<input class="in hot" id="d_hotReason" value="${esc(l.hot ? l.hotReason : "")}"></label>
       </div>
+      ${G.gmailConfigured() ? calCheckbox("d_cal") : ""}
       <label class="lbl">Notizen<textarea class="in" id="d_notes" rows="4">${esc(l.notes)}</textarea></label>
       ${(l.mailLog || []).length ? `<div><span class="step">Gesendete Mails</span><div class="hist">${l.mailLog.slice().reverse().map(m => `<span>${fmtDateTime(m.at)} · ${esc(nameOf(m.by))} · ${esc(m.subject)}${m.files ? ` · 📎 ${m.files}` : ""}</span>`).join("")}</div></div>` : ""}
       <div><span class="step">Anrufverlauf</span><div class="hist">${calls.length ? calls.map(c => `<span>${fmtDateTime(c.startedAt)} · ${esc(nameOf(c.user))} · ${fmtDur(c.durationSec)} · ${esc(resLabel[c.result] || c.result)}</span>`).join("") : "Noch nicht angerufen."}</div></div>
@@ -652,8 +659,10 @@ async function saveDetail(id) {
   };
   if (data.status === "gewonnen" && !l.wonAt) data.wonAt = now();
   if (data.status === "angebot" && !l.offerSentAt) { data.offerSentAt = now(); data.offerBy = me(); }
+  const doCal = document.getElementById("d_cal")?.checked && G.calendarConnected();
   closeModal();
   await setLead(id, data, "Gespeichert ✅");
+  if (doCal) syncCalendar({ ...l, ...data }).catch(e => toast("Kalender: " + e.message));
 }
 
 
@@ -716,16 +725,114 @@ function leadOverview(l, { live = false } = {}) {
   </section>`;
 }
 
+
+// ---------- Kalender ----------
+function calCheckbox(id) {
+  const ok = G.calendarConnected();
+  return `<label data-show="calafter" class="calrow"><input type="checkbox" id="${id}" ${ok ? "checked" : "disabled"} style="width:18px;height:18px;accent-color:#1D4ED8">
+    📅 Termine in Google Kalender eintragen <span class="meta">(Folgetermin + Entwurf-Frist, mit Erinnerung)</span>
+    ${ok ? "" : `<button type="button" class="mini pri calhint" data-cm="cal-connect">Google verbinden</button>`}</label>`;
+}
+
+const fmtTime = ts => new Date(ts).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+function evFor(l, kind) {
+  const pkg = PACKAGES.find(p => p.id === l.package)?.name;
+  const desc = [
+    `Telefon: ${cleanPhone(l.phone)}`, l.contactPerson && `Ansprechpartner: ${l.contactPerson}`, l.email && `E-Mail: ${l.email}`,
+    pkg && `Paket: ${pkg}`, l.hotReason && `Heiß: ${l.hotReason}`, "", "Colben Media CRM: https://w4j6gpnb8j-eng.github.io/colben-crm/"
+  ].filter(x => x !== undefined && x !== false && x !== null).join("\n");
+  if (kind === "draft") return { summary: `✏️ Entwurf schicken: ${l.name}`, description: desc, start: l.draftDue, allDay: true, location: l.address || l.city || "" };
+  const label = l.status === "rueckruf" || l.status === "nicht_erreicht" ? "📞 Rückruf" : "📞 Folgetermin";
+  return { summary: `${label}: ${l.name}`, description: desc, start: l.followUp, minutes: 15, location: l.address || l.city || "" };
+}
+
+// Folgetermin + Entwurf-Frist eines Leads in den Google Kalender schreiben (anlegen oder verschieben)
+async function syncCalendar(l) {
+  const upd = {}; const done = [];
+  if (l.followUp && !l.callbackDone && l.status !== "gewonnen" && l.calEventAt !== l.followUp) {
+    upd.calEventId = await G.upsertEvent(l.calEventId, evFor(l, "follow")); upd.calEventAt = l.followUp; done.push("Termin");
+  }
+  if (l.draftDue && l.status === "interesse" && l.draftEventAt !== l.draftDue) {
+    upd.draftEventId = await G.upsertEvent(l.draftEventId, evFor(l, "draft")); upd.draftEventAt = l.draftDue; done.push("Entwurf-Frist");
+  }
+  if (Object.keys(upd).length) { await updateDoc(doc(db, "leads", l.id), upd); toast(`📅 ${done.join(" + ")} im Google Kalender`); }
+  return done.length;
+}
+
+async function calAdd(id, kind) {
+  const l = leadById(id); if (!l) return;
+  if (G.calendarConnected()) { try { await syncCalendar(l); } catch (e) { toast("Kalender: " + e.message); } return; }
+  window.open(G.calendarLink(evFor(l, kind)), "_blank", "noopener");
+}
+
+// Alle Termine im Zeitraum [from, to)
+function calItems(from, to) {
+  const out = [];
+  for (const l of S.leads) {
+    if (l.followUp && !l.callbackDone && l.status !== "gewonnen" && l.followUp >= from && l.followUp < to)
+      out.push({ l, at: l.followUp, kind: "follow", synced: l.calEventAt === l.followUp });
+    if (l.draftDue && l.status === "interesse" && l.draftDue >= from && l.draftDue < to)
+      out.push({ l, at: startOfDay(l.draftDue), kind: "draft", allDay: true, synced: l.draftEventAt === l.draftDue });
+  }
+  return out.sort((a, b) => (a.allDay ? 0 : 1) - (b.allDay ? 0 : 1) || a.at - b.at);
+}
+
+function calCard(it) {
+  const l = it.l, live = S.active?.leadId === l.id;
+  const kindLbl = it.kind === "draft" ? "✏️ Entwurf schicken" : (l.status === "rueckruf" || l.status === "nicht_erreicht" ? "📞 Rückruf" : "📞 Folgetermin");
+  return `
+  <div class="calcard k-${it.kind} ${it.at < now() && it.kind === "follow" ? "late" : ""}">
+    <div class="calt">${it.allDay ? "Ganztägig" : fmtTime(it.at)} · <span>${kindLbl}</span></div>
+    <button class="nm" style="font-size:14px" data-action="detail" data-id="${l.id}">${isHot(l) ? "🔥 " : ""}${esc(l.name)}</button>
+    <span class="meta">${esc([l.contactPerson, l.city].filter(Boolean).join(" · "))}</span>
+    <div class="acts">
+      ${it.kind === "follow" ? (live ? `<button class="mini" data-action="hangup">Auflegen</button>` : telHref(l.phone) ? `<button class="mini pri" data-action="call" data-id="${l.id}" ${S.active ? "disabled" : ""}>📞 Anrufen</button>` : "") : (l.email && G.gmailConfigured() ? `<button class="mini pri" data-action="compose" data-id="${l.id}">✉️ Entwurf mailen</button>` : "")}
+      ${it.kind === "follow" ? `<button class="mini" data-action="cal-done" data-id="${l.id}" title="Erledigt">✓</button>` : ""}
+      ${it.synced ? `<span class="synced" title="Steht im Google Kalender">✓ Google</span>` : `<button class="mini" data-action="cal-add" data-id="${l.id}" data-kind="${it.kind}" title="In Google Kalender eintragen">📅 Google</button>`}
+    </div>
+  </div>`;
+}
+
+function viewCalendar() {
+  const t = now();
+  const today0 = startOfDay(t);
+  const dow = (new Date(today0).getDay() + 6) % 7; // Mo = 0
+  const week0 = today0 - dow * DAY + S.calWeek * 7 * DAY;
+  const overdue = S.calWeek === 0 ? calItems(0, today0).filter(i => i.kind === "follow") : [];
+  const days = Array.from({ length: 7 }, (_, i) => week0 + i * DAY);
+  const kw = (() => { const d = new Date(week0 + 3 * DAY); const y0 = new Date(d.getFullYear(), 0, 4); return 1 + Math.round(((d - y0) / DAY - 3 + ((y0.getDay() + 6) % 7)) / 7); })();
+  const range = `${new Date(week0).toLocaleDateString("de-DE", { day: "numeric", month: "short" })} – ${new Date(week0 + 6 * DAY).toLocaleDateString("de-DE", { day: "numeric", month: "short", year: "numeric" })}`;
+  const total = calItems(week0, week0 + 7 * DAY).length;
+  return `
+  <div class="headline">
+    <div><h1>📅 Kalender</h1><p class="sub">KW ${kw} · ${range} · ${total} Termin${total === 1 ? "" : "e"}${G.calendarConnected() ? " · ✓ mit Google Kalender verbunden" : ""}</p></div>
+    <div class="chips">
+      <button class="chip" data-action="cal-week" data-w="-1">← Woche</button>
+      <button class="chip ${S.calWeek === 0 ? "on" : ""}" data-action="cal-week" data-w="0">Heute</button>
+      <button class="chip" data-action="cal-week" data-w="1">Woche →</button>
+    </div>
+  </div>
+  ${!G.calendarConnected() && G.gmailConfigured() ? `<div class="empty" style="display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap"><span>💡 Verbinde Google, dann landen neue Folgetermine automatisch in eurem Google Kalender (mit Erinnerung aufs Handy).</span><button class="btn pri" data-action="gmail-connect">🔗 Google verbinden</button></div>` : ""}
+  ${overdue.length ? `<section class="calover"><h2>⚠️ Überfällig · ${overdue.length}</h2><div class="calrowx">${overdue.map(calCard).join("")}</div></section>` : ""}
+  <section class="calweek">
+    ${days.map(d => { const items = calItems(d, d + DAY); const isToday = d === today0; return `
+      <div class="calday ${isToday ? "today" : ""} ${d < today0 ? "past" : ""}">
+        <div class="calhead"><span>${new Date(d).toLocaleDateString("de-DE", { weekday: "short" })}</span><strong>${new Date(d).getDate()}.${new Date(d).getMonth() + 1}.</strong>${items.length ? `<em>${items.length}</em>` : ""}</div>
+        ${items.map(calCard).join("") || `<div class="calempty">–</div>`}
+      </div>`; }).join("")}
+  </section>`;
+}
+
 // ---------- Gmail ----------
 function mailHeaderButton() {
   if (!G.gmailConfigured()) return "";
-  if (!G.gmailConnected()) return `<button class="chip" data-action="gmail-connect" title="Gmail verbinden">✉️ Gmail verbinden</button>`;
+  if (!G.gmailConnected()) return `<button class="chip" data-action="gmail-connect" title="Gmail &amp; Kalender verbinden">🔗 Google verbinden</button>`;
   const n = S.mail.unread;
-  return `<button class="chip ${n ? "warn on" : ""}" data-action="inbox" title="Posteingang">✉️ ${n ? `${n} neu` : "Postfach"}</button>`;
+  return `${G.calendarConnected() ? "" : `<button class="chip warn" data-action="gmail-connect" title="Kalender-Zugriff erlauben">📅 Kalender freigeben</button>`}<button class="chip ${n ? "warn on" : ""}" data-action="inbox" title="Posteingang">✉️ ${n ? `${n} neu` : "Postfach"}</button>`;
 }
 
 async function gmailConnect() {
-  try { await G.connect(); toast("Gmail verbunden ✅"); render(); pollMail(); }
+  try { await G.connect(); toast(G.calendarConnected() ? "Gmail + Kalender verbunden ✅" : "Gmail verbunden ✅"); render(); pollMail(); }
   catch (e) { toast("Gmail: " + e.message); }
 }
 
@@ -859,7 +966,10 @@ document.addEventListener("click", e => {
     case "lose": openLoseModal(id); break;
     case "compose": openCompose(id); break;
     case "gmail-connect": gmailConnect(); break;
+    case "cal-done": setLead(id, { callbackDone: true }, "Termin erledigt ✅"); break;
     case "inbox": openInbox(); break;
+    case "cal-week": S.calWeek = a.dataset.w === "0" ? 0 : S.calWeek + (+a.dataset.w); render(); break;
+    case "cal-add": calAdd(id, a.dataset.kind); break;
     case "do-import": doImport(); break;
     case "cancel-import": S.importData = null; render(); break;
     case "logout": if (S.active) return toast("Erst den Anruf auswerten."); signOut(auth); break;
@@ -898,6 +1008,7 @@ function onModal(c) {
     case "compose": openCompose(c.dataset.id); break;
     case "send-mail": sendMail(c.dataset.id); break;
     case "gmail-connect": gmailConnect(); break;
+    case "cal-connect": G.connect().then(() => { toast("Kalender verbunden ✅"); const cb = $modal.querySelector("[data-show=calafter] input"); if (cb) { cb.disabled = false; cb.checked = true; } const hint = $modal.querySelector(".calhint"); if (hint) hint.remove(); render(); }).catch(e => toast(e.message)); break;
     case "open-thread": window.open(G.threadUrl(c.dataset.t), "_blank", "noopener"); break;
     case "open-inbox": window.open(G.inboxUrl(), "_blank", "noopener"); break;
     case "lead-from-mail": closeModal(); openDetail(c.dataset.id); break;
