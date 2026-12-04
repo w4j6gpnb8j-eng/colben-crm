@@ -119,8 +119,9 @@ export function leadPriority(l, now) {
   if (isCallbackDue(l, now)) return 1;
   if (isHot(l)) return 2;
   if (l.status === "interesse" || l.status === "angebot") return 3;
-  if (l.status === "neu") return 4;
-  if (l.status === "nicht_erreicht" || l.status === "rueckruf") return 5;
+  // Nicht erreicht bleibt an seiner Stelle zwischen den neuen Leads (nicht nach hinten sortieren)
+  if (l.status === "neu" || l.status === "nicht_erreicht") return 4;
+  if (l.status === "rueckruf") return 5;
   return 9;
 }
 

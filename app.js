@@ -1,12 +1,12 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, setPersistence, browserLocalPersistence } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import { getFirestore, collection, doc, onSnapshot, addDoc, updateDoc, writeBatch } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
-import { firebaseConfig, TEAM, PACKAGES, DAILY_GOAL, INTEREST_REASONS, NO_INTEREST_REASONS, EMAIL_TEMPLATES, SENDER_NAME } from "./config.js?v=20261204180550";
-import * as G from "./gmail.js?v=20261204180550";
+import { firebaseConfig, TEAM, PACKAGES, DAILY_GOAL, INTEREST_REASONS, NO_INTEREST_REASONS, EMAIL_TEMPLATES, SENDER_NAME } from "./config.js?v=20261204180906";
+import * as G from "./gmail.js?v=20261204180906";
 import {
   STATUS, DAY, MISSES_FOR_CALLBACK, startOfDay, telHref, cleanPhone, autoHotReason, isHot, isCallbackDue, nextStep, sortLeads, filterLeads,
   kpis, reasonStats, applyCallResult, isReplied, fmtDate, fmtDateTime, fmtDur, IMPORT_FIELDS, mapColumns, rowsToLeads
-} from "./logic.js?v=20261204180550";
+} from "./logic.js?v=20261204180906";
 
 const fb = initializeApp(firebaseConfig);
 const auth = getAuth(fb);
@@ -444,8 +444,8 @@ function openCallModal() {
           </div>
         </div>
         <label class="lbl" data-show="notreached"><span>${missNo >= MISSES_FOR_CALLBACK
-          ? `📅 ${missNo}. Mal nicht erreicht → kommt in die Rückruf-Liste. Wann?`
-          : `Versuch ${missNo}/${MISSES_FOR_CALLBACK} nicht erreicht → bleibt in der Lead-Liste. Rückruf trotzdem festlegen? <span style="font-weight:500;color:#5B6478">(optional)</span>`}</span>
+          ? `📅 ${missNo}. Mal nicht erreicht → bleibt in der Lead-Liste und bekommt einen Rückruf-Termin. Wann?`
+          : `${missNo}× nicht erreicht → bleibt einfach in der Lead-Liste. Rückruf-Termin festlegen? <span style="font-weight:500;color:#5B6478">(optional)</span>`}</span>
           <input class="in" id="followUpNR" type="datetime-local" value="${missNo >= MISSES_FOR_CALLBACK ? toLocalInput(tomorrow10, true) : ""}">${quickChips("followUpNR", true)}</label>
         <label class="lbl">Notiz<textarea class="in" id="notes" rows="2" style="resize:vertical" placeholder="Was war los?"></textarea></label>
         ${G.gmailConfigured() ? `<label data-show="mailafter" style="display:flex;gap:8px;align-items:center;font-size:14px;font-weight:600"><input type="checkbox" id="mailAfter" style="width:18px;height:18px;accent-color:#1D4ED8"> ✉️ Danach direkt Mail schreiben (Angebot/Entwurf)</label>` : ""}
@@ -510,7 +510,7 @@ function updateCM() {
   const reached = CM.reached === "erreicht";
   const chosen = !!CM.tile;
   $modal.querySelectorAll("[data-cm=tile]").forEach(b => b.classList.toggle("on", b.dataset.v === CM.tile));
-  const nr = CM.missNo >= MISSES_FOR_CALLBACK ? "→ Rückruf-Liste" : `${CM.missNo}/${MISSES_FOR_CALLBACK} · bleibt in Liste`;
+  const nr = CM.missNo >= MISSES_FOR_CALLBACK ? `${CM.missNo}× · bleibt in Liste + Rückruf` : `${CM.missNo}× · bleibt in Lead-Liste`;
   const tdest = { interesse: "→ Interesse · Entwurf", rueckruf: "→ Rückruf-Liste", kein_interesse: "→ Kein Interesse", nicht_erreicht: nr, mailbox: nr, falsche_nummer: "→ Verloren" };
   $modal.querySelectorAll("[data-tile-dest]").forEach(s => { s.textContent = tdest[s.dataset.tileDest]; });
   $modal.querySelectorAll("[data-cm=reached]").forEach(b => b.classList.toggle("on", b.dataset.v === CM.reached));
@@ -530,7 +530,7 @@ function updateCM() {
   q("#reasonTitle").innerHTML = (neg ? "Warum kein Interesse?" : "Warum Interesse?") + ` <span>(mehrere möglich, wird ausgewertet)</span>`;
   q("#reasonPills").innerHTML = all.map(r => `<button class="pill ${neg ? "neg" : ""} ${CM.reasons.has(r) ? "on" : ""}" data-cm="reason" data-v="${esc(r)}">${esc(r)}</button>`).join("");
   const nrDate = document.getElementById("followUpNR")?.value;
-  const dest = !reached ? (CM.reached === "falsche_nummer" ? "Verloren (falsche Nummer)" : (CM.missNo >= MISSES_FOR_CALLBACK || nrDate) ? "Rückruf-Liste" : `Lead-Liste (${CM.missNo}/${MISSES_FOR_CALLBACK} nicht erreicht)`)
+  const dest = !reached ? (CM.reached === "falsche_nummer" ? "Verloren (falsche Nummer)" : (CM.missNo >= MISSES_FOR_CALLBACK || nrDate) ? `Lead-Liste + Rückruf-Termin (${CM.missNo}× nicht erreicht)` : `Lead-Liste – bleibt an seiner Stelle (${CM.missNo}× nicht erreicht)`)
     : { interesse: "Interesse · Entwurf schicken", rueckruf: "Rückruf-Liste", kein_interesse: "Kein Interesse" }[CM.outcome];
   q("#destInfo").innerHTML = chosen ? `Landet in: <strong>${dest}</strong>` : `<span style="color:#B91C1C;font-weight:700">↑ Erst auswählen, was passiert ist</span>`;
   $modal.querySelectorAll("[data-cm^=save]").forEach(b => b.classList.toggle("wait", !chosen));
@@ -563,7 +563,7 @@ async function saveCall(next) {
   const t = now();
   const list = sortLeads(filterLeads(S.leads, S.filter, S.search, t), t).filter(x => x.id !== l.id && telHref(x.phone) && !lockedByOther(x));
   S.active = null; saveActive(); closeModal();
-  toast(reached ? "Gespeichert 💪" : update.followUp ? "Rückruf eingeplant 📅" : `Nicht erreicht (${update.missCount}/${MISSES_FOR_CALLBACK}) – bleibt in der Liste`);
+  toast(reached ? "Gespeichert 💪" : update.followUp ? "Rückruf eingeplant 📅" : `${update.missCount}× nicht erreicht – bleibt in der Lead-Liste`);
   if (mailAfter) { setTimeout(() => openCompose(l.id, form.email, CM.outcome === "interesse" ? "entwurf" : "angebot"), 400); return; }
   if (next && list[0]) {
     S.flashId = list[0].id; render();
