@@ -1,6 +1,6 @@
 // Gmail-Anbindung über Google Identity Services (OAuth im Browser, kein Server nötig).
 // Rechte: nur Mails SENDEN und Posteingang LESEN. Kein Löschen, kein Ändern.
-import { GOOGLE_CLIENT_ID, GMAIL_ACCOUNT } from "./config.js";
+import { GOOGLE_CLIENT_ID, GMAIL_ACCOUNT } from "./config.js?v=20261204180550";
 
 const SCOPES = "https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.readonly";
 const API = "https://gmail.googleapis.com/gmail/v1/users/me/";

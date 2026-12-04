@@ -1,12 +1,12 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, setPersistence, browserLocalPersistence } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import { getFirestore, collection, doc, onSnapshot, addDoc, updateDoc, writeBatch } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
-import { firebaseConfig, TEAM, PACKAGES, DAILY_GOAL, INTEREST_REASONS, NO_INTEREST_REASONS, EMAIL_TEMPLATES, SENDER_NAME } from "./config.js";
-import * as G from "./gmail.js";
+import { firebaseConfig, TEAM, PACKAGES, DAILY_GOAL, INTEREST_REASONS, NO_INTEREST_REASONS, EMAIL_TEMPLATES, SENDER_NAME } from "./config.js?v=20261204180550";
+import * as G from "./gmail.js?v=20261204180550";
 import {
   STATUS, DAY, MISSES_FOR_CALLBACK, startOfDay, telHref, cleanPhone, autoHotReason, isHot, isCallbackDue, nextStep, sortLeads, filterLeads,
   kpis, reasonStats, applyCallResult, isReplied, fmtDate, fmtDateTime, fmtDur, IMPORT_FIELDS, mapColumns, rowsToLeads
-} from "./logic.js";
+} from "./logic.js?v=20261204180550";
 
 const fb = initializeApp(firebaseConfig);
 const auth = getAuth(fb);
@@ -91,6 +91,7 @@ function subscribe() {
   unsubs.push(onSnapshot(collection(db, "leads"), snap => {
     S.online = true;
     S.leads = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    migrateOldCallbacks();
     // Lokalen aktiven Anruf verwerfen, wenn Lead gelöscht wurde
     if (S.active && !leadById(S.active.leadId)) { S.active = null; saveActive(); }
     render();
@@ -101,6 +102,15 @@ function subscribe() {
     S.calls = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     render();
   }, onErr));
+}
+
+// Alte Version hat "Nicht erreicht" sofort in den Rückruf gesteckt → einmalig korrigieren
+let migrated = false;
+function migrateOldCallbacks() {
+  if (migrated || !S.leads.length) return; migrated = true;
+  const fix = S.leads.filter(l => l.status === "nicht_erreicht" && l.missCount == null && !l.callbackDone && (l.attempts || 0) < MISSES_FOR_CALLBACK);
+  fix.forEach(l => updateDoc(doc(db, "leads", l.id), { missCount: l.attempts || 1, followUp: null, callbackDone: true }).catch(() => {}));
+  if (fix.length) toast(`🧹 ${fix.length} Leads aus dem Rückruf zurück in die Liste (unter 3 Versuche)`);
 }
 
 // ---------- Render ----------
@@ -363,6 +373,7 @@ async function startCall(id) {
   if (lockedByOther(l)) return toast(`${nameOf(l.lockedBy)} telefoniert gerade mit ${l.name}.`);
   S.active = { leadId: id, startedAt: now() }; saveActive();
   render();
+  window.scrollTo({ top: 0, behavior: "smooth" });
   // Mac: tel:-Link → FaceTime → "Über iPhone anrufen"
   const a = document.createElement("a"); a.href = telHref(l.phone); a.click();
   try { await updateDoc(doc(db, "leads", id), { lockedBy: me(), lockedAt: now() }); } catch (e) { fail(e); }
@@ -394,7 +405,7 @@ function openCallModal() {
   const l = leadById(S.active.leadId); if (!l) return discardCall();
   const dur = (S.active.endedAt - S.active.startedAt) / 1000;
   Object.assign(CM, {
-    reached: "erreicht", outcome: "interesse",
+    tile: null, reached: null, outcome: null,
     reasons: new Set(l.interestReasons || []),
     hot: isHot(l), pkg: l.package || ""
   });
@@ -413,13 +424,10 @@ function openCallModal() {
         <button class="hotbtn" data-cm="hot">${FLAME()} Heißer Lead</button>
       </div>
       <div class="dbody">
-        <div style="display:flex;flex-direction:column;gap:8px"><span class="step">1 · Wen erreicht?</span>
-          <div class="seg-row">${[["erreicht", "✅", "Erreicht", "green"], ["nicht_erreicht", "📵", "Nicht erreicht", "gray"], ["mailbox", "📼", "Mailbox", "gray"], ["falsche_nummer", "⛔", "Falsche Nummer", "red"]].map(([v, i, t, tone], n) => `<button class="seg big" data-tone="${tone}" data-cm="reached" data-v="${v}"><span class="ico">${i}</span>${t}<kbd>${n + 1}</kbd></button>`).join("")}</div>
+        <div style="display:flex;flex-direction:column;gap:10px"><span class="step" style="font-size:15px">Was ist passiert? <span>(Taste 1–6)</span></span>
+          <div class="tiles">${TILES.map((t, n) => `<button class="tile" data-tone="${t.tone}" data-cm="tile" data-v="${t.id}"><span class="ico">${t.ico}</span><span class="tt">${t.label}</span><span class="td" data-tile-dest="${t.id}"></span><kbd>${n + 1}</kbd></button>`).join("")}</div>
         </div>
         <div data-show="reached" style="display:flex;flex-direction:column;gap:20px">
-          <div style="display:flex;flex-direction:column;gap:8px"><span class="step">2 · Ergebnis</span>
-            <div class="seg-row">${[["interesse", "💡", "Interesse → Entwurf", "blue"], ["rueckruf", "📅", "Rückruf vereinbart", "orange"], ["kein_interesse", "👎", "Kein Interesse", "red"]].map(([v, i, t, tone]) => `<button class="seg big" data-tone="${tone}" data-cm="outcome" data-v="${v}"><span class="ico">${i}</span>${t}</button>`).join("")}</div>
-          </div>
           <div style="display:flex;flex-direction:column;gap:8px"><span class="step" id="reasonTitle"></span>
             <div class="seg-row" id="reasonPills" style="flex:none"></div>
             <input class="in" id="customReason" placeholder="Eigener Grund + Enter" style="max-width:320px">
@@ -464,6 +472,23 @@ function openCallModal() {
   updateCM();
 }
 
+const TILES = [
+  { id: "interesse", ico: "💡", label: "Interesse", tone: "blue", reached: "erreicht", outcome: "interesse" },
+  { id: "rueckruf", ico: "📅", label: "Rückruf vereinbart", tone: "orange", reached: "erreicht", outcome: "rueckruf" },
+  { id: "kein_interesse", ico: "👎", label: "Kein Interesse", tone: "red", reached: "erreicht", outcome: "kein_interesse" },
+  { id: "nicht_erreicht", ico: "📵", label: "Nicht erreicht", tone: "gray", reached: "nicht_erreicht", outcome: null },
+  { id: "mailbox", ico: "📼", label: "Mailbox", tone: "gray", reached: "mailbox", outcome: null },
+  { id: "falsche_nummer", ico: "⛔", label: "Falsche Nummer", tone: "red", reached: "falsche_nummer", outcome: null }
+];
+function setTile(id) {
+  const t = TILES.find(x => x.id === id); if (!t) return;
+  const wasNeg = CM.outcome === "kein_interesse";
+  CM.tile = id; CM.reached = t.reached; CM.outcome = t.outcome;
+  if (wasNeg !== (CM.outcome === "kein_interesse")) CM.reasons = new Set();
+  if (CM.outcome === "kein_interesse") CM.hot = false;
+  updateCM();
+}
+
 function quickChips(target, withTime) {
   const opts = withTime
     ? [["heute18", "Heute 18:00"], ["morgen10", "Morgen 10:00"], ["d3", "In 3 Tagen"], ["w1", "Nächste Woche"], ["clear", "✕"]]
@@ -483,12 +508,17 @@ function applyQuick(c) {
 function updateCM() {
   const q = s => $modal.querySelector(s);
   const reached = CM.reached === "erreicht";
+  const chosen = !!CM.tile;
+  $modal.querySelectorAll("[data-cm=tile]").forEach(b => b.classList.toggle("on", b.dataset.v === CM.tile));
+  const nr = CM.missNo >= MISSES_FOR_CALLBACK ? "→ Rückruf-Liste" : `${CM.missNo}/${MISSES_FOR_CALLBACK} · bleibt in Liste`;
+  const tdest = { interesse: "→ Interesse · Entwurf", rueckruf: "→ Rückruf-Liste", kein_interesse: "→ Kein Interesse", nicht_erreicht: nr, mailbox: nr, falsche_nummer: "→ Verloren" };
+  $modal.querySelectorAll("[data-tile-dest]").forEach(s => { s.textContent = tdest[s.dataset.tileDest]; });
   $modal.querySelectorAll("[data-cm=reached]").forEach(b => b.classList.toggle("on", b.dataset.v === CM.reached));
   $modal.querySelectorAll("[data-cm=outcome]").forEach(b => b.classList.toggle("on", b.dataset.v === CM.outcome));
   $modal.querySelectorAll("[data-cm=pkg]").forEach(b => b.classList.toggle("on", b.dataset.v === CM.pkg));
   q("[data-cm=hot]").classList.toggle("on", CM.hot);
-  q("[data-show=reached]").hidden = !reached;
-  q("[data-show=notreached]").hidden = reached || CM.reached === "falsche_nummer";
+  q("[data-show=reached]").hidden = !chosen || !reached;
+  q("[data-show=notreached]").hidden = !chosen || reached || CM.reached === "falsche_nummer";
   q("[data-show=hot]").hidden = !CM.hot || !reached;
   q("[data-show=interesse]").hidden = CM.outcome !== "interesse";
   q("[data-show=pkg]").hidden = CM.outcome === "kein_interesse";
@@ -497,16 +527,18 @@ function updateCM() {
   const neg = CM.outcome === "kein_interesse";
   const base = neg ? NO_INTEREST_REASONS : INTEREST_REASONS;
   const all = [...new Set([...base, ...CM.reasons])];
-  q("#reasonTitle").innerHTML = (neg ? "3 · Warum kein Interesse?" : "3 · Warum Interesse?") + ` <span>(mehrere möglich, wird ausgewertet)</span>`;
+  q("#reasonTitle").innerHTML = (neg ? "Warum kein Interesse?" : "Warum Interesse?") + ` <span>(mehrere möglich, wird ausgewertet)</span>`;
   q("#reasonPills").innerHTML = all.map(r => `<button class="pill ${neg ? "neg" : ""} ${CM.reasons.has(r) ? "on" : ""}" data-cm="reason" data-v="${esc(r)}">${esc(r)}</button>`).join("");
   const nrDate = document.getElementById("followUpNR")?.value;
   const dest = !reached ? (CM.reached === "falsche_nummer" ? "Verloren (falsche Nummer)" : (CM.missNo >= MISSES_FOR_CALLBACK || nrDate) ? "Rückruf-Liste" : `Lead-Liste (${CM.missNo}/${MISSES_FOR_CALLBACK} nicht erreicht)`)
     : { interesse: "Interesse · Entwurf schicken", rueckruf: "Rückruf-Liste", kein_interesse: "Kein Interesse" }[CM.outcome];
-  q("#destInfo").innerHTML = `Landet in: <strong>${dest}</strong>`;
+  q("#destInfo").innerHTML = chosen ? `Landet in: <strong>${dest}</strong>` : `<span style="color:#B91C1C;font-weight:700">↑ Erst auswählen, was passiert ist</span>`;
+  $modal.querySelectorAll("[data-cm^=save]").forEach(b => b.classList.toggle("wait", !chosen));
 }
 
 async function saveCall(next) {
   const l = leadById(S.active.leadId); if (!l) return discardCall();
+  if (!CM.tile) { toast("Erst auswählen, was passiert ist ☝️"); $modal.querySelector(".tiles")?.scrollIntoView({ behavior: "smooth", block: "center" }); return; }
   const v = id => document.getElementById(id)?.value ?? "";
   const reached = CM.reached === "erreicht";
   const followUp = reached ? fromInput(v("followUp")) : fromInput(v("followUpNR"));
@@ -846,6 +878,7 @@ document.addEventListener("input", e => {
 function onModal(c) {
   switch (c.dataset.cm) {
     case "reached": CM.reached = c.dataset.v; updateCM(); break;
+    case "tile": setTile(c.dataset.v); break;
     case "quick": applyQuick(c); break;
     case "outcome": {
       const wasNeg = CM.outcome === "kein_interesse"; CM.outcome = c.dataset.v;
@@ -883,9 +916,7 @@ document.addEventListener("keydown", e => {
   if (!inCall) return;
   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); saveCall(true); return; }
   const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || "");
-  if (!typing && /^[1-4]$/.test(e.key)) {
-    CM.reached = ["erreicht", "nicht_erreicht", "mailbox", "falsche_nummer"][+e.key - 1]; updateCM();
-  }
+  if (!typing && /^[1-6]$/.test(e.key)) setTile(TILES[+e.key - 1].id);
 });
 
 // Timer

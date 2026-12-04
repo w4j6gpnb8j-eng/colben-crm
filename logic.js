@@ -252,7 +252,7 @@ export function applyCallResult(lead, f, { user, startedAt, endedAt }) {
 
 // ---------- Import ----------
 export const IMPORT_FIELDS = [
-  { key: "name",     label: "Firma *",         re: /^(name|firma|firmenname|betrieb|unternehmen|business|company|title|titel)$/i, fuzzy: /firma|betrieb|name|unternehmen/i },
+  { key: "name",     label: "Firma *",         re: /^(name|firma|firmenname|betrieb|unternehmen|geschäft|geschaeft|business|company|title|titel)$/i, fuzzy: /firma|betrieb|name|unternehmen|geschäft/i },
   { key: "phone",    label: "Telefon *",       re: /^(telefon|tel|phone|telefonnummer|nummer|phone_number|rufnummer)$/i, fuzzy: /tel|phone|nummer|rufn/i },
   { key: "city",     label: "Ort",             re: /^(ort|stadt|city|stadtteil|plz\/ort)$/i, fuzzy: /ort|stadt|city/i },
   { key: "address",  label: "Adresse",         re: /^(adresse|address|anschrift|straße|strasse)$/i, fuzzy: /adress|anschrift|stra/i },
@@ -263,6 +263,7 @@ export const IMPORT_FIELDS = [
   { key: "contactPerson", label: "Ansprechpartner", re: /^(ansprechpartner|inhaber|kontakt|contact)$/i, fuzzy: /ansprech|inhaber|kontakt/i },
   { key: "email",    label: "E-Mail",          re: /^(e-?mail|mail)$/i, fuzzy: /mail/i },
   { key: "website",  label: "Website",         re: /^(website|webseite|url|homepage)$/i, fuzzy: /web|url|homepage/i },
+  { key: "hotReason", label: "Heiß, weil …",  re: /^(heiß.*|heiss.*|hot|top-?lead.*)$/i, fuzzy: /heiß|heiss|top-?lead/i },
   { key: "notes",    label: "Notiz",           re: /^(notiz|notizen|notes|bemerkung|kommentar|hinweis)$/i, fuzzy: /notiz|note|bemerk|komment|hinweis/i }
 ];
 
@@ -319,7 +320,7 @@ export function rowsToLeads(rows, map, existing = [], now = Date.now()) {
       contactPerson: get("contactPerson"), email, website: get("website"),
       notes: notes.filter(Boolean).join(" · "),
       extra: extraFields(r, map),
-      status: "neu", attempts: 0, hot: null, hotReason: "",
+      status: "neu", attempts: 0, hot: get("hotReason") ? true : null, hotReason: get("hotReason"),
       createdAt: now, updatedAt: now
     });
   }
