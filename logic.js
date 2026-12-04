@@ -15,6 +15,7 @@ export const STATUS = {
 export const OPEN_STATUSES = ["neu", "nicht_erreicht", "rueckruf", "interesse", "angebot"];
 
 export const DAY = 86400000;
+export const MISSES_FOR_CALLBACK = 3; // erst beim 3. Mal "nicht erreicht" in die Rückruf-Liste
 
 export function startOfDay(ts) { const d = new Date(ts); d.setHours(0, 0, 0, 0); return d.getTime(); }
 export function endOfDay(ts) { return startOfDay(ts) + DAY - 1; }
@@ -24,6 +25,11 @@ export function normPhone(p) {
   if (s.startsWith("00")) s = "+" + s.slice(2);
   if (s.startsWith("+49")) s = "0" + s.slice(3);
   return s;
+}
+
+// Anzeige: Hochkomma aus Excel/Sheets und Hinweise in Klammern entfernen
+export function cleanPhone(p) {
+  return String(p ?? "").replace(/\([^)]*\)/g, "").replace(/^['’`\s]+/, "").trim();
 }
 
 export function telHref(p) {
@@ -41,6 +47,10 @@ export function parseNum(v) {
 // Automatischer "heiß"-Vorschlag (nur wenn keiner manuell gesetzt wurde)
 export function autoHotReason(l) {
   if (!l || l.website) return "";
+  if (l.score != null && l.score >= 9) {
+    const mail = l.email ? " + E-Mail bekannt" : "";
+    return `Top Lead-Score ${String(l.score).replace(".", ",")}${mail}.`;
+  }
   const r = l.rating, n = l.reviews;
   if (r != null && n != null && r >= 4.5 && n >= 50) {
     return `Keine Website, ${String(r).replace(".", ",")}★ bei ${n} Google-Bewertungen.`;
@@ -52,6 +62,11 @@ export function autoHotReason(l) {
 export function isHot(l) {
   if (!OPEN_STATUSES.includes(l.status)) return false;
   return !!l.hot || (!!autoHotReason(l) && l.hot !== false);
+}
+
+// Lead hat per Mail geantwortet und wurde danach noch nicht angerufen
+export function isReplied(l) {
+  return !!l.lastReplyAt && l.lastReplyAt > (l.lastCallAt || 0);
 }
 
 export function isCallbackDue(l, now) {
@@ -90,12 +105,16 @@ export function nextStep(l, now) {
     const d = Math.floor((now - l.offerSentAt) / DAY);
     return { text: d === 0 ? "Angebot heute raus" : `Angebot seit ${d} Tag${d === 1 ? "" : "en"}`, overdue: d >= 5 };
   }
+  if (l.status === "nicht_erreicht" && l.missCount) {
+    return { text: `${l.missCount}× nicht erreicht – nochmal probieren`, overdue: false };
+  }
   if (l.status === "verloren" || l.status === "kein_interesse") return { text: l.lossReason || "–", overdue: false };
   return { text: "–", overdue: false };
 }
 
 // Sortierung: überfällig → fällig → heiß → offen → Rest
 export function leadPriority(l, now) {
+  if (isReplied(l) && l.status !== "gewonnen") return -1;
   if (isOverdue(l, now)) return 0;
   if (isCallbackDue(l, now)) return 1;
   if (isHot(l)) return 2;
@@ -120,6 +139,7 @@ export function filterLeads(leads, filter, search, now) {
       case "alle": return OPEN_STATUSES.includes(l.status) || isCallbackDue(l, now);
       case "faellig": return isCallbackDue(l, now);
       case "heiss": return isHot(l);
+      case "antworten": return isReplied(l);
       case "erledigt": return !OPEN_STATUSES.includes(l.status) && !isCallbackDue(l, now);
       default: return l.status === filter;
     }
@@ -188,14 +208,23 @@ export function applyCallResult(lead, f, { user, startedAt, endedAt }) {
   u.hot = !!f.hot;
   u.hotReason = f.hot ? (f.hotReason || "").trim() : "";
 
+  if (reached) u.missCount = 0;
   if (!reached) {
     if (f.reached === "falsche_nummer") {
       u.status = "verloren"; u.lossReasons = ["Falsche Nummer"]; u.lossReason = "Falsche Nummer";
       u.followUp = null; u.callbackDone = true;
     } else {
+      const misses = (lead.missCount || 0) + 1;
+      u.missCount = misses;
       u.status = lead.status === "neu" || !lead.status ? "nicht_erreicht" : lead.status;
-      u.followUp = f.followUp || (startOfDay(now) + DAY + 10 * 3600000);
-      u.callbackDone = false;
+      if (misses >= MISSES_FOR_CALLBACK) {
+        u.followUp = f.followUp || (startOfDay(now) + DAY + 10 * 3600000);
+        u.callbackDone = false;
+      } else {
+        // 1. + 2. Versuch: bleibt in der normalen Liste, Rückruf nur wenn bewusst eingetragen
+        u.followUp = f.followUp || null;
+        u.callbackDone = !f.followUp;
+      }
     }
     return { call, update: u };
   }
@@ -228,6 +257,7 @@ export const IMPORT_FIELDS = [
   { key: "city",     label: "Ort",             re: /^(ort|stadt|city|stadtteil|plz\/ort)$/i, fuzzy: /ort|stadt|city/i },
   { key: "address",  label: "Adresse",         re: /^(adresse|address|anschrift|straße|strasse)$/i, fuzzy: /adress|anschrift|stra/i },
   { key: "category", label: "Branche",         re: /^(branche|kategorie|category|typ|art)$/i, fuzzy: /branch|kateg|categ/i },
+  { key: "score",    label: "Lead-Score",      re: /^(lead-?score|score|punkte)$/i, fuzzy: /score/i },
   { key: "rating",   label: "Bewertung (★)",   re: /^(bewertung|rating|sterne|stars)$/i, fuzzy: /bewertung(?!en)|rating|stern/i },
   { key: "reviews",  label: "Anz. Bewertungen", re: /^(bewertungen|reviews|anzahl bewertungen|rezensionen|review count)$/i, fuzzy: /bewertungen|reviews|rezens|anzahl/i },
   { key: "contactPerson", label: "Ansprechpartner", re: /^(ansprechpartner|inhaber|kontakt|contact)$/i, fuzzy: /ansprech|inhaber|kontakt/i },
@@ -248,22 +278,47 @@ export function mapColumns(headers) {
   return map;
 }
 
+// Alle Spalten, die keinem Feld zugeordnet sind, bleiben als "extra" erhalten (nichts geht verloren)
+export function extraFields(row, map) {
+  const used = new Set(Object.values(map).filter(Boolean));
+  const out = {};
+  for (const [k, v] of Object.entries(row)) {
+    const key = String(k).trim(), val = String(v ?? "").trim();
+    if (!key || used.has(k) || !val || /^__EMPTY/.test(key)) continue;
+    out[key.replace(/[.\/#$\[\]]/g, " ").slice(0, 60)] = val.slice(0, 500);
+    if (Object.keys(out).length >= 25) break;
+  }
+  return out;
+}
+
 export function rowsToLeads(rows, map, existing = [], now = Date.now()) {
-  const seen = new Set(existing.map(l => normPhone(l.phone)).filter(Boolean));
+  const seen = new Set(existing.flatMap(l => [normPhone(l.phone), l.email ? "mail:" + String(l.email).toLowerCase() : ""]).filter(k => k && k !== "mail:"));
   const leads = []; let dupes = 0, invalid = 0;
   for (const r of rows) {
     const get = k => map[k] ? String(r[map[k]] ?? "").trim() : "";
-    const name = get("name"), phone = get("phone");
-    if (!name || normPhone(phone).replace("+", "").length < 5) { invalid++; continue; }
+    const name = get("name");
+    const rawPhone = get("phone"), rawEmail = get("email");
+    const phone = cleanPhone(rawPhone);
+    const emailLooksOk = /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(rawEmail);
+    const email = emailLooksOk ? rawEmail : "";
+    const notes = [get("notes")];
+    const phoneNote = /\(([^)]*)\)/.exec(rawPhone); if (phoneNote) notes.push("Telefon: " + phoneNote[1].trim());
+    if (rawEmail && !emailLooksOk) notes.push(rawEmail.replace(/^\(|\)$/g, "").trim());
+    for (const [k, v] of Object.entries(r)) if (/^__EMPTY/.test(k) && String(v).trim()) notes.push(String(v).trim());
     const np = normPhone(phone);
-    if (seen.has(np)) { dupes++; continue; }
-    seen.add(np);
+    const phoneOk = np.replace("+", "").length >= 5;
+    const emailOk = /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(email);
+    if (!name || (!phoneOk && !emailOk)) { invalid++; continue; }
+    const key = phoneOk ? np : "mail:" + email.toLowerCase();
+    if (seen.has(key)) { dupes++; continue; }
+    seen.add(key);
     leads.push({
       name, phone, phoneNorm: np,
       city: get("city"), address: get("address"), category: get("category"),
-      rating: parseNum(get("rating")), reviews: parseNum(get("reviews")),
-      contactPerson: get("contactPerson"), email: get("email"), website: get("website"),
-      notes: get("notes"),
+      rating: parseNum(get("rating")), reviews: parseNum(get("reviews")), score: parseNum(get("score")),
+      contactPerson: get("contactPerson"), email, website: get("website"),
+      notes: notes.filter(Boolean).join(" · "),
+      extra: extraFields(r, map),
       status: "neu", attempts: 0, hot: null, hotReason: "",
       createdAt: now, updatedAt: now
     });

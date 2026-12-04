@@ -1,10 +1,11 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, setPersistence, browserLocalPersistence } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import { getFirestore, collection, doc, onSnapshot, addDoc, updateDoc, writeBatch } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
-import { firebaseConfig, TEAM, PACKAGES, DAILY_GOAL, INTEREST_REASONS, NO_INTEREST_REASONS } from "./config.js";
+import { firebaseConfig, TEAM, PACKAGES, DAILY_GOAL, INTEREST_REASONS, NO_INTEREST_REASONS, EMAIL_TEMPLATES, SENDER_NAME } from "./config.js";
+import * as G from "./gmail.js";
 import {
-  STATUS, DAY, startOfDay, telHref, autoHotReason, isHot, isCallbackDue, nextStep, sortLeads, filterLeads,
-  kpis, reasonStats, applyCallResult, fmtDate, fmtDateTime, fmtDur, IMPORT_FIELDS, mapColumns, rowsToLeads
+  STATUS, DAY, MISSES_FOR_CALLBACK, startOfDay, telHref, cleanPhone, autoHotReason, isHot, isCallbackDue, nextStep, sortLeads, filterLeads,
+  kpis, reasonStats, applyCallResult, isReplied, fmtDate, fmtDateTime, fmtDur, IMPORT_FIELDS, mapColumns, rowsToLeads
 } from "./logic.js";
 
 const fb = initializeApp(firebaseConfig);
@@ -16,7 +17,8 @@ setPersistence(auth, browserLocalPersistence).catch(() => {});
 const S = {
   user: null, leads: [], calls: [], online: true,
   view: "dashboard", filter: "alle", search: "", scope: "me", limit: 150,
-  active: loadActive(), flashId: null, importData: null
+  active: loadActive(), flashId: null, importData: null,
+  mail: { unread: 0, msgs: [], err: "" }
 };
 let unsubs = [];
 
@@ -59,6 +61,7 @@ onAuthStateChanged(auth, user => {
   if (!isTeamEmail(user.email)) { $app.innerHTML = `<div class="login"><form><h1>Kein Zugriff</h1><p class="sub">${esc(user.email)} ist nicht im Team.</p><button class="btn" type="button" data-action="logout">Abmelden</button></form></div>`; return; }
   subscribe();
   render();
+  setTimeout(pollMail, 2500);
 });
 
 function renderLogin(error = "") {
@@ -122,6 +125,7 @@ function header() {
     <div class="brand">${LOGO(36)}<span>Colben</span><b style="margin-left:-10px">Media</b><span class="badge-crm">CRM</span></div>
     <nav class="nav">${nav.map(([v, l]) => `<button data-action="view" data-view="${v}" class="${S.view === v ? "on" : ""}">${l}</button>`).join("")}</nav>
     <div class="who">
+      ${mailHeaderButton()}
       <span class="live ${S.online ? "" : "off"}"><i></i>${S.online ? "Live synchron" : "Offline"}</span>
       <span class="avatar" title="${esc(me())}">${esc(nameOf(me()).slice(0, 1).toUpperCase())}</span>
       <button class="linkbtn" data-action="logout">Abmelden</button>
@@ -140,7 +144,7 @@ function viewDashboard() {
   // aktiver Anruf immer ganz oben
   if (S.active) { const i = list.findIndex(l => l.id === S.active.leadId); if (i > 0) list.unshift(list.splice(i, 1)[0]); }
   const cnt = f => filterLeads(S.leads, f, "", t).length;
-  const filters = [["alle", "Alle offenen"], ["faellig", `Rückruf fällig · ${cnt("faellig")}`], ["heiss", `🔥 Heiß · ${cnt("heiss")}`], ["neu", `Neu · ${cnt("neu")}`], ["nicht_erreicht", `Nicht erreicht · ${cnt("nicht_erreicht")}`], ["interesse", `Interesse · ${cnt("interesse")}`], ["erledigt", "Erledigt"]];
+  const filters = [["alle", "Alle offenen"], ["faellig", `Rückruf fällig · ${cnt("faellig")}`], ["heiss", `🔥 Heiß · ${cnt("heiss")}`], ["antworten", `📩 Antworten · ${cnt("antworten")}`], ["neu", `Neu · ${cnt("neu")}`], ["nicht_erreicht", `Nicht erreicht · ${cnt("nicht_erreicht")}`], ["interesse", `Interesse · ${cnt("interesse")}`], ["erledigt", "Erledigt"]];
   const delta = k.rateDelta == null ? "" : k.rateDelta >= 0 ? `<span class="up">▲ ${k.rateDelta} % zur Vorwoche</span>` : `<span class="down">▼ ${-k.rateDelta} % zur Vorwoche</span>`;
 
   return `
@@ -154,6 +158,8 @@ function viewDashboard() {
       <button class="chip ${S.scope === "team" ? "on" : ""}" data-action="scope" data-scope="team">Team</button>
     </div>
   </div>
+
+  ${S.active && leadById(S.active.leadId) && !S.active.endedAt ? leadOverview(leadById(S.active.leadId), { live: true }) : ""}
 
   <section class="kpis">
     <div class="kpi"><span class="kl">Anrufe gesamt</span><span class="kv">${k.total.toLocaleString("de-DE")}</span><span class="ks">seit Start</span></div>
@@ -218,8 +224,8 @@ function leadRow(l) {
     ${live ? `<span style="width:12px;height:12px;border-radius:50%;background:#DC2626;margin-left:14px"></span>`
       : showCheck ? `<input class="cbx" type="checkbox" data-action="check" data-id="${l.id}" ${l.callbackDone ? "checked" : ""} aria-label="Rückruf erledigt">` : `<span></span>`}
     <div style="display:flex;flex-direction:column;gap:2px;min-width:0">
-      <span style="display:flex;gap:6px;align-items:center">${isHot(l) ? FLAME() : ""}<button class="nm" style="font-size:15px" data-action="detail" data-id="${l.id}">${esc(l.name)}</button></span>
-      <span class="meta">${esc([l.city, l.phone, l.category].filter(Boolean).join(" · "))}</span>
+      <span style="display:flex;gap:6px;align-items:center">${isHot(l) ? FLAME() : ""}<button class="nm" style="font-size:15px" data-action="detail" data-id="${l.id}">${esc(l.name)}</button>${isReplied(l) ? `<span class="replied" title="Hat per Mail geantwortet">📩 Antwort</span>` : ""}${l.email && G.gmailConfigured() ? `<button class="mailbtn" data-action="compose" data-id="${l.id}" title="Mail an ${esc(l.email)}" aria-label="Mail an ${esc(l.name)}">✉️</button>` : ""}</span>
+      <span class="meta">${esc([l.city, cleanPhone(l.phone), l.category].filter(Boolean).join(" · "))}</span>
     </div>
     ${live ? `<span style="font-weight:700;color:#B91C1C">● Im Gespräch</span>` : `<span class="tag t-${l.status || "neu"}">${st.label}</span>`}
     ${live ? `<span class="timer" data-timer>${fmtDur((t - S.active.startedAt) / 1000)}</span>` : `<span class="next ${ns.overdue ? "overdue" : ""}">${esc(ns.text)}</span>`}
@@ -251,10 +257,10 @@ function viewPipeline() {
   <div class="headline"><div><h1>Angebots-Pipeline</h1><p class="sub">Ab Entwurf wird's ernst: hier sind alle, die kurz vorm Abschluss stehen.</p></div></div>
   <section class="kanban">
     <div class="col"><div class="ch"><span>Entwurf in Arbeit</span><span>${by("interesse").length}</span></div>
-      ${by("interesse").map(l => card(l, `<button class="mini pri" data-action="offer" data-id="${l.id}">Angebot verschickt →</button><button class="mini" data-action="lose" data-id="${l.id}">Verloren</button>`)).join("") || `<span class="meta">Leer</span>`}
+      ${by("interesse").map(l => card(l, `<button class="mini pri" data-action="offer" data-id="${l.id}">📨 Angebot raus</button>${l.email && G.gmailConfigured() ? `<button class="mini" data-action="compose" data-id="${l.id}">✉️ Mail</button>` : ""}<button class="mini lose" data-action="lose" data-id="${l.id}">✕ Verloren</button>`)).join("") || `<span class="meta">Leer</span>`}
     </div>
     <div class="col hot"><div class="ch" style="color:#9A3412"><span>🔥 Angebot verschickt</span><span>${by("angebot").length}</span></div>
-      ${by("angebot").map(l => card(l, `<button class="mini win" data-action="win" data-id="${l.id}">Gewonnen 🎉</button><button class="mini" data-action="lose" data-id="${l.id}">Verloren</button>`)).join("") || `<span class="meta">Leer</span>`}
+      ${by("angebot").map(l => card(l, `<button class="mini win" data-action="win" data-id="${l.id}">🏆 Gewonnen</button>${l.email && G.gmailConfigured() ? `<button class="mini" data-action="compose" data-id="${l.id}">✉️ Nachfassen</button>` : ""}<button class="mini lose" data-action="lose" data-id="${l.id}">✕ Verloren</button>`)).join("") || `<span class="meta">Leer</span>`}
     </div>
     <div class="col win"><div class="ch" style="color:#166534"><span>Gewonnen</span><span>${won.length}</span></div>
       ${won.slice(0, 20).map(l => card(l, "")).join("") || `<span class="meta">Der erste kommt bald 💪</span>`}
@@ -393,6 +399,8 @@ function openCallModal() {
     hot: isHot(l), pkg: l.package || ""
   });
   const tomorrow10 = startOfDay(now()) + DAY + 10 * 3600000;
+  const missNo = (l.missCount || 0) + 1;
+  CM.missNo = missNo;
   $modal.innerHTML = `
   <div class="overlay">
     <section class="dialog" role="dialog" aria-modal="true" aria-label="Anruf auswerten">
@@ -400,17 +408,17 @@ function openCallModal() {
         <div style="display:flex;flex-direction:column;gap:4px">
           <span class="over">Anruf beendet · ${fmtDur(dur)} Min</span>
           <h2>${esc(l.name)}</h2>
-          <span class="meta">${esc([l.city, l.phone, `${(l.attempts || 0) + 1}. Versuch`].filter(Boolean).join(" · "))}</span>
+          <span class="meta">${esc([l.city, cleanPhone(l.phone), `${(l.attempts || 0) + 1}. Versuch`].filter(Boolean).join(" · "))}</span>
         </div>
         <button class="hotbtn" data-cm="hot">${FLAME()} Heißer Lead</button>
       </div>
       <div class="dbody">
         <div style="display:flex;flex-direction:column;gap:8px"><span class="step">1 · Wen erreicht?</span>
-          <div class="seg-row">${[["erreicht", "✓ Erreicht"], ["nicht_erreicht", "Nicht erreicht"], ["mailbox", "Mailbox"], ["falsche_nummer", "Falsche Nummer"]].map(([v, t]) => `<button class="seg" data-cm="reached" data-v="${v}">${t}</button>`).join("")}</div>
+          <div class="seg-row">${[["erreicht", "✅", "Erreicht", "green"], ["nicht_erreicht", "📵", "Nicht erreicht", "gray"], ["mailbox", "📼", "Mailbox", "gray"], ["falsche_nummer", "⛔", "Falsche Nummer", "red"]].map(([v, i, t, tone], n) => `<button class="seg big" data-tone="${tone}" data-cm="reached" data-v="${v}"><span class="ico">${i}</span>${t}<kbd>${n + 1}</kbd></button>`).join("")}</div>
         </div>
         <div data-show="reached" style="display:flex;flex-direction:column;gap:20px">
           <div style="display:flex;flex-direction:column;gap:8px"><span class="step">2 · Ergebnis</span>
-            <div class="seg-row">${[["interesse", "Interesse → Entwurf"], ["rueckruf", "Rückruf vereinbart"], ["kein_interesse", "Kein Interesse"]].map(([v, t]) => `<button class="seg" data-cm="outcome" data-v="${v}">${t}</button>`).join("")}</div>
+            <div class="seg-row">${[["interesse", "💡", "Interesse → Entwurf", "blue"], ["rueckruf", "📅", "Rückruf vereinbart", "orange"], ["kein_interesse", "👎", "Kein Interesse", "red"]].map(([v, i, t, tone]) => `<button class="seg big" data-tone="${tone}" data-cm="outcome" data-v="${v}"><span class="ico">${i}</span>${t}</button>`).join("")}</div>
           </div>
           <div style="display:flex;flex-direction:column;gap:8px"><span class="step" id="reasonTitle"></span>
             <div class="seg-row" id="reasonPills" style="flex:none"></div>
@@ -420,32 +428,55 @@ function openCallModal() {
           <div class="grid2">
             <label class="lbl">Ansprechpartner<input class="in" id="contactPerson" value="${esc(l.contactPerson)}"></label>
             <label class="lbl">E-Mail<input class="in" id="email" type="email" value="${esc(l.email)}"></label>
-            <label class="lbl" data-show="interesse">Frist: Entwurf schicken bis<input class="in" id="draftDue" type="date" value="${toLocalInput(l.draftDue || now() + 3 * DAY)}"></label>
-            <label class="lbl"><span id="followLabel">Folgetermin (Anruf)</span><input class="in" id="followUp" type="datetime-local" value="${toLocalInput(l.followUp && !l.callbackDone ? l.followUp : null, true)}"></label>
+            <div class="lbl" data-show="interesse"><label for="draftDue">Frist: Entwurf schicken bis</label><input class="in" id="draftDue" type="date" value="${toLocalInput(l.draftDue || now() + 3 * DAY)}">${quickChips("draftDue", false)}</div>
+            <div class="lbl"><label for="followUp" id="followLabel">Folgetermin (Anruf)</label><input class="in" id="followUp" type="datetime-local" value="${toLocalInput(l.followUp && !l.callbackDone ? l.followUp : null, true)}">${quickChips("followUp", true)}</div>
           </div>
           <div data-show="pkg" style="display:flex;flex-direction:column;gap:8px"><span class="step">Paket</span>
-            <div class="grid3">${PACKAGES.map(p => `<button class="seg" data-cm="pkg" data-v="${p.id}">${esc(p.name)}<small>${p.price ? p.price.toLocaleString("de-DE") + " €" : "Preis in config.js"}</small></button>`).join("")}</div>
+            <div class="grid3">${PACKAGES.map(p => `<button class="seg pkg" data-tone="blue" data-cm="pkg" data-v="${p.id}">${esc(p.name)}<small>${p.price ? p.price.toLocaleString("de-DE") + " €" : "Preis in config.js"}</small></button>`).join("")}</div>
           </div>
         </div>
-        <label class="lbl" data-show="notreached">Rückruf wann?<input class="in" id="followUpNR" type="datetime-local" value="${toLocalInput(tomorrow10, true)}"></label>
+        <label class="lbl" data-show="notreached"><span>${missNo >= MISSES_FOR_CALLBACK
+          ? `📅 ${missNo}. Mal nicht erreicht → kommt in die Rückruf-Liste. Wann?`
+          : `Versuch ${missNo}/${MISSES_FOR_CALLBACK} nicht erreicht → bleibt in der Lead-Liste. Rückruf trotzdem festlegen? <span style="font-weight:500;color:#5B6478">(optional)</span>`}</span>
+          <input class="in" id="followUpNR" type="datetime-local" value="${missNo >= MISSES_FOR_CALLBACK ? toLocalInput(tomorrow10, true) : ""}">${quickChips("followUpNR", true)}</label>
         <label class="lbl">Notiz<textarea class="in" id="notes" rows="2" style="resize:vertical" placeholder="Was war los?"></textarea></label>
+        ${G.gmailConfigured() ? `<label data-show="mailafter" style="display:flex;gap:8px;align-items:center;font-size:14px;font-weight:600"><input type="checkbox" id="mailAfter" style="width:18px;height:18px;accent-color:#1D4ED8"> ✉️ Danach direkt Mail schreiben (Angebot/Entwurf)</label>` : ""}
       </div>
       <div class="dfoot">
-        <span class="meta" id="destInfo"></span>
-        <div style="display:flex;gap:10px;flex-wrap:wrap">
-          <button class="btn" data-cm="discard" title="z. B. verwählt – wird nicht gezählt">Verwerfen</button>
-          <button class="btn" data-cm="save">Nur speichern</button>
-          <button class="btn pri" data-cm="save-next">Speichern &amp; nächster Lead →</button>
+        <div style="display:flex;flex-direction:column;gap:6px">
+          <span class="dest" id="destInfo"></span>
+          <button class="linkbtn danger" data-cm="discard" title="z. B. verwählt – wird nicht gezählt">🗑 Anruf verwerfen</button>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+          <button class="btn ghost" data-cm="save">Speichern</button>
+          <button class="btn pri big" data-cm="save-next">✓ Speichern &amp; nächster Lead <kbd class="lt">⌘↵</kbd></button>
         </div>
       </div>
     </section>
   </div>`;
+  document.getElementById("followUpNR").addEventListener("input", updateCM);
   document.getElementById("customReason").addEventListener("keydown", e => {
     if (e.key !== "Enter") return;
     e.preventDefault();
     const v = e.target.value.trim(); if (!v) return;
     CM.reasons.add(v); e.target.value = ""; updateCM();
   });
+  updateCM();
+}
+
+function quickChips(target, withTime) {
+  const opts = withTime
+    ? [["heute18", "Heute 18:00"], ["morgen10", "Morgen 10:00"], ["d3", "In 3 Tagen"], ["w1", "Nächste Woche"], ["clear", "✕"]]
+    : [["d2", "+2 Tage"], ["d3", "+3 Tage"], ["w1", "+1 Woche"]];
+  return `<div class="quick">${opts.map(([k, t]) => `<button type="button" class="qchip" data-cm="quick" data-target="${target}" data-k="${k}" data-time="${withTime ? 1 : 0}">${t}</button>`).join("")}</div>`;
+}
+function applyQuick(c) {
+  const el = document.getElementById(c.dataset.target); if (!el) return;
+  if (c.dataset.k === "clear") { el.value = ""; updateCM(); return; }
+  const base = startOfDay(now());
+  const map = { heute18: 18 * 3600000, morgen10: DAY + 10 * 3600000, d2: 2 * DAY + 10 * 3600000, d3: 3 * DAY + 10 * 3600000, w1: 7 * DAY + 10 * 3600000 };
+  el.value = toLocalInput(base + map[c.dataset.k], c.dataset.time === "1");
+  el.closest(".lbl")?.querySelectorAll(".qchip").forEach(b => b.classList.toggle("on", b === c));
   updateCM();
 }
 
@@ -461,15 +492,17 @@ function updateCM() {
   q("[data-show=hot]").hidden = !CM.hot || !reached;
   q("[data-show=interesse]").hidden = CM.outcome !== "interesse";
   q("[data-show=pkg]").hidden = CM.outcome === "kein_interesse";
+  const ma = q("[data-show=mailafter]"); if (ma) ma.hidden = !reached || CM.outcome === "kein_interesse";
   q("#followLabel").textContent = CM.outcome === "rueckruf" ? "Rückruf-Termin *" : CM.outcome === "kein_interesse" ? "Später nochmal probieren? (optional)" : "Folgetermin (Anruf, optional)";
   const neg = CM.outcome === "kein_interesse";
   const base = neg ? NO_INTEREST_REASONS : INTEREST_REASONS;
   const all = [...new Set([...base, ...CM.reasons])];
   q("#reasonTitle").innerHTML = (neg ? "3 · Warum kein Interesse?" : "3 · Warum Interesse?") + ` <span>(mehrere möglich, wird ausgewertet)</span>`;
   q("#reasonPills").innerHTML = all.map(r => `<button class="pill ${neg ? "neg" : ""} ${CM.reasons.has(r) ? "on" : ""}" data-cm="reason" data-v="${esc(r)}">${esc(r)}</button>`).join("");
-  const dest = !reached ? (CM.reached === "falsche_nummer" ? "Verloren (falsche Nummer)" : "Rückruf-Liste")
+  const nrDate = document.getElementById("followUpNR")?.value;
+  const dest = !reached ? (CM.reached === "falsche_nummer" ? "Verloren (falsche Nummer)" : (CM.missNo >= MISSES_FOR_CALLBACK || nrDate) ? "Rückruf-Liste" : `Lead-Liste (${CM.missNo}/${MISSES_FOR_CALLBACK} nicht erreicht)`)
     : { interesse: "Interesse · Entwurf schicken", rueckruf: "Rückruf-Liste", kein_interesse: "Kein Interesse" }[CM.outcome];
-  q("#destInfo").innerHTML = `→ landet in <strong style="color:#1D4ED8">${dest}</strong>`;
+  q("#destInfo").innerHTML = `Landet in: <strong>${dest}</strong>`;
 }
 
 async function saveCall(next) {
@@ -487,6 +520,8 @@ async function saveCall(next) {
   };
   const { call, update } = applyCallResult(l, form, { user: me(), startedAt: S.active.startedAt, endedAt: S.active.endedAt || now() });
   if (!reached) { delete update.contactPerson; delete update.email; }
+  const mailAfter = reached && CM.outcome !== "kein_interesse" && !!document.getElementById("mailAfter")?.checked;
+  if (mailAfter && !G.isSingleEmail(form.email)) return toast("Für die Mail bitte eine gültige E-Mail eintragen.");
   const btns = $modal.querySelectorAll("[data-cm^=save]"); btns.forEach(b => b.disabled = true);
   try {
     await addDoc(collection(db, "calls"), call);
@@ -496,7 +531,8 @@ async function saveCall(next) {
   const t = now();
   const list = sortLeads(filterLeads(S.leads, S.filter, S.search, t), t).filter(x => x.id !== l.id && telHref(x.phone) && !lockedByOther(x));
   S.active = null; saveActive(); closeModal();
-  toast(reached ? "Gespeichert 💪" : "Rückruf eingeplant 📅");
+  toast(reached ? "Gespeichert 💪" : update.followUp ? "Rückruf eingeplant 📅" : `Nicht erreicht (${update.missCount}/${MISSES_FOR_CALLBACK}) – bleibt in der Liste`);
+  if (mailAfter) { setTimeout(() => openCompose(l.id, form.email, CM.outcome === "interesse" ? "entwurf" : "angebot"), 400); return; }
   if (next && list[0]) {
     S.flashId = list[0].id; render();
     document.getElementById("row-" + list[0].id)?.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -522,7 +558,7 @@ function openLoseModal(id) {
       <label class="lbl">Kurz notieren<input class="in" id="lossNote"></label>
       <label style="display:flex;gap:8px;align-items:center;font-size:14px"><input type="checkbox" id="retry" checked style="width:18px;height:18px;accent-color:#1D4ED8">In 3 Monaten nochmal anrufen</label>
     </div>
-    <div class="dfoot"><span></span><div style="display:flex;gap:10px"><button class="btn" data-cm="close">Abbrechen</button><button class="btn dark" data-cm="lose-save" data-id="${id}">Verloren speichern</button></div></div>
+    <div class="dfoot"><button class="linkbtn" data-cm="close">Abbrechen</button><button class="btn pri big" data-cm="lose-save" data-id="${id}">✕ Als verloren speichern</button></div>
   </section></div>`;
   document.getElementById("lossReason").addEventListener("change", e => { document.getElementById("otherWrap").hidden = e.target.value !== "__other"; });
 }
@@ -551,9 +587,11 @@ function openDetail(id) {
   <div class="overlay"><section class="dialog" role="dialog" aria-modal="true" aria-label="Lead bearbeiten">
     <div class="dhead"><div style="display:flex;flex-direction:column;gap:4px"><span class="over">${esc(STATUS[l.status]?.label || "")} · ${l.attempts || 0} Anrufe</span><h2>${esc(l.name)}</h2><span class="meta">${esc([l.address || l.city, l.category, l.rating ? l.rating + "★ (" + (l.reviews || 0) + ")" : ""].filter(Boolean).join(" · "))}</span></div></div>
     <div class="dbody">
+      ${leadOverview(l)}
+      <span class="step" style="margin-top:4px">Bearbeiten</span>
       <div class="grid2">
         <label class="lbl">Firma<input class="in" id="d_name" value="${esc(l.name)}"></label>
-        <label class="lbl">Telefon<input class="in" id="d_phone" value="${esc(l.phone)}"></label>
+        <label class="lbl">Telefon<input class="in" id="d_phone" value="${esc(cleanPhone(l.phone))}"></label>
         <label class="lbl">Ansprechpartner<input class="in" id="d_contactPerson" value="${esc(l.contactPerson)}"></label>
         <label class="lbl">E-Mail<input class="in" id="d_email" value="${esc(l.email)}"></label>
         <label class="lbl">Status<select class="in" id="d_status">${Object.entries(STATUS).map(([k, s]) => `<option value="${k}" ${l.status === k ? "selected" : ""}>${s.label}</option>`).join("")}</select></label>
@@ -562,9 +600,10 @@ function openDetail(id) {
         <label class="lbl">Heiß, weil … (leer = nicht heiß)<input class="in hot" id="d_hotReason" value="${esc(l.hot ? l.hotReason : "")}"></label>
       </div>
       <label class="lbl">Notizen<textarea class="in" id="d_notes" rows="4">${esc(l.notes)}</textarea></label>
+      ${(l.mailLog || []).length ? `<div><span class="step">Gesendete Mails</span><div class="hist">${l.mailLog.slice().reverse().map(m => `<span>${fmtDateTime(m.at)} · ${esc(nameOf(m.by))} · ${esc(m.subject)}${m.files ? ` · 📎 ${m.files}` : ""}</span>`).join("")}</div></div>` : ""}
       <div><span class="step">Anrufverlauf</span><div class="hist">${calls.length ? calls.map(c => `<span>${fmtDateTime(c.startedAt)} · ${esc(nameOf(c.user))} · ${fmtDur(c.durationSec)} · ${esc(resLabel[c.result] || c.result)}</span>`).join("") : "Noch nicht angerufen."}</div></div>
     </div>
-    <div class="dfoot"><span></span><div style="display:flex;gap:10px"><button class="btn" data-cm="close">Schließen</button><button class="btn pri" data-cm="detail-save" data-id="${id}">Speichern</button></div></div>
+    <div class="dfoot"><span>${l.email && G.gmailConfigured() ? `<button class="btn" data-cm="compose" data-id="${id}">✉️ Mail schreiben</button>` : ""}</span><div style="display:flex;gap:10px;align-items:center"><button class="linkbtn" data-cm="close">Schließen</button><button class="btn pri big" data-cm="detail-save" data-id="${id}">✓ Speichern</button></div></div>
   </section></div>`;
 }
 
@@ -583,6 +622,188 @@ async function saveDetail(id) {
   if (data.status === "angebot" && !l.offerSentAt) { data.offerSentAt = now(); data.offerBy = me(); }
   closeModal();
   await setLead(id, data, "Gespeichert ✅");
+}
+
+
+
+// ---------- Lead-Übersicht (für den Call) ----------
+function leadOverview(l, { live = false } = {}) {
+  const t = now();
+  const calls = S.calls.filter(c => c.leadId === l.id).sort((a, b) => b.startedAt - a.startedAt);
+  const resLabel = { interesse: "Interesse", rueckruf: "Rückruf vereinbart", kein_interesse: "Kein Interesse", nicht_erreicht: "Nicht erreicht", mailbox: "Mailbox", falsche_nummer: "Falsche Nummer" };
+  const pkg = PACKAGES.find(p => p.id === l.package);
+  const maps = l.address || l.city ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([l.name, l.address || l.city].filter(Boolean).join(" "))}` : "";
+  const web = l.website ? (/^https?:/i.test(l.website) ? l.website : "https://" + l.website) : "";
+  const stars = l.rating != null ? `${String(l.rating).replace(".", ",")} ★${l.reviews != null ? ` · ${l.reviews} Bewertungen` : ""}` : "";
+  const why = l.hot ? l.hotReason : autoHotReason(l);
+  const fact = (k, v) => v ? `<div class="ovf"><span>${k}</span><strong>${v}</strong></div>` : "";
+  const extra = Object.entries(l.extra || {});
+  const ns = nextStep(l, t);
+  const lastNotes = String(l.notes || "").split("\n").filter(Boolean).slice(0, 4);
+  return `
+  <section class="ov ${live ? "oncall" : ""}">
+    <div class="ovhead">
+      <div style="display:flex;flex-direction:column;gap:4px;min-width:0">
+        <span class="over">${live ? `● IM GESPRÄCH · <span data-timer>${fmtDur((t - S.active.startedAt) / 1000)}</span>` : "LEAD-ÜBERSICHT"}</span>
+        <h2 style="font-size:24px">${isHot(l) ? "🔥 " : ""}${esc(l.name)}</h2>
+        <span class="ovsub">${esc([l.category, l.city].filter(Boolean).join(" · "))}${stars ? ` · ${esc(stars)}` : ""}</span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <span class="tag t-${l.status || "neu"}">${STATUS[l.status]?.label || "Neu"}</span>
+        ${live ? `<button class="callbtn end" data-action="hangup" aria-label="Anruf beenden">${HANGUP}</button>` : ""}
+      </div>
+    </div>
+    ${why ? `<div class="why" style="margin:0 20px">${l.hot ? "🔥 " : "Vorschlag: "}„${esc(why)}“</div>` : ""}
+    <div class="ovgrid">
+      <div class="ovcol">
+        <span class="ovt">Kontakt</span>
+        ${fact("Telefon", esc(cleanPhone(l.phone)))}
+        ${fact("Ansprechpartner", esc(l.contactPerson))}
+        ${fact("E-Mail", l.email ? `${esc(l.email)}${G.gmailConfigured() ? ` <button class="mailbtn" style="display:inline-grid;vertical-align:middle" data-action="compose" data-id="${l.id}" aria-label="Mail schreiben">✉️</button>` : ""}` : "")}
+        ${fact("Adresse", maps ? `<a href="${maps}" target="_blank" rel="noopener">${esc(l.address || l.city)} ↗</a>` : "")}
+        ${fact("Website", web ? `<a href="${esc(web)}" target="_blank" rel="noopener">${esc(l.website)} ↗</a>` : `<span style="color:#C2410C">Keine Website ✓</span>`)}
+      </div>
+      <div class="ovcol">
+        <span class="ovt">Stand</span>
+        ${fact("Nächster Schritt", `<span class="${ns.overdue ? "next overdue" : ""}">${esc(ns.text)}</span>`)}
+        ${fact("Paket", pkg ? `${esc(pkg.name)}${pkg.price ? ` · ${pkg.price.toLocaleString("de-DE")} €` : ""}` : "")}
+        ${fact("Lead-Score", l.score != null ? String(l.score).replace(".", ",") : "")}
+        ${fact("Versuche", `${l.attempts || 0}× angerufen${l.lastCallAt ? ` · zuletzt ${fmtDateTime(l.lastCallAt)}` : ""}`)}
+        ${fact("Interesse wegen", esc((l.interestReasons || []).join(", ")))}
+        ${fact("Kein Interesse wegen", esc((l.lossReasons || []).join(", ")))}
+        ${isReplied(l) ? fact("Mail-Antwort", `📩 ${esc(l.lastReplySubject || "neue Antwort")} · ${fmtDateTime(l.lastReplyAt)}`) : ""}
+      </div>
+      <div class="ovcol">
+        <span class="ovt">Verlauf</span>
+        ${calls.length ? calls.slice(0, 4).map(c => `<div class="ovh">${fmtDateTime(c.startedAt)} · ${esc(nameOf(c.user))} · <b>${esc(resLabel[c.result] || c.result)}</b></div>`).join("") : `<div class="ovh">Noch nie angerufen – Erstkontakt!</div>`}
+        ${(l.mailLog || []).slice(-2).reverse().map(m => `<div class="ovh">✉️ ${fmtDateTime(m.at)} · ${esc(m.subject)}</div>`).join("")}
+        ${lastNotes.length ? `<span class="ovt" style="margin-top:8px">Notizen</span>${lastNotes.map(n => `<div class="ovh">${esc(n)}</div>`).join("")}` : ""}
+      </div>
+    </div>
+    ${extra.length ? `<details class="ovextra"><summary>Weitere Infos aus der Lead-Tabelle (${extra.length})</summary><div class="ovgrid" style="padding:10px 0 0">${extra.map(([k, v]) => fact(esc(k), esc(v))).join("")}</div></details>` : ""}
+  </section>`;
+}
+
+// ---------- Gmail ----------
+function mailHeaderButton() {
+  if (!G.gmailConfigured()) return "";
+  if (!G.gmailConnected()) return `<button class="chip" data-action="gmail-connect" title="Gmail verbinden">✉️ Gmail verbinden</button>`;
+  const n = S.mail.unread;
+  return `<button class="chip ${n ? "warn on" : ""}" data-action="inbox" title="Posteingang">✉️ ${n ? `${n} neu` : "Postfach"}</button>`;
+}
+
+async function gmailConnect() {
+  try { await G.connect(); toast("Gmail verbunden ✅"); render(); pollMail(); }
+  catch (e) { toast("Gmail: " + e.message); }
+}
+
+async function pollMail() {
+  if (!G.gmailConnected() || !S.user) return;
+  try {
+    const r = await G.unread();
+    S.mail = { unread: r.count, msgs: r.msgs, err: "" };
+    // Antworten von Leads erkennen → Lead nach oben + heiß
+    const byEmail = new Map(S.leads.filter(l => l.email).map(l => [String(l.email).trim().toLowerCase(), l]));
+    for (const m of r.msgs) {
+      const l = byEmail.get(m.email);
+      if (l && (!l.lastReplyAt || m.date > l.lastReplyAt)) {
+        await updateDoc(doc(db, "leads", l.id), {
+          lastReplyAt: m.date, lastReplySubject: m.subject || "", lastReplyThread: m.threadId,
+          ...(l.hot ? {} : { hot: true, hotReason: "Hat per Mail geantwortet" })
+        }).catch(() => {});
+      }
+    }
+  } catch (e) { S.mail.err = e.message; }
+  if (!$modal.innerHTML && document.activeElement?.id !== "search") render();
+}
+setInterval(pollMail, 120000);
+
+function openInbox() {
+  const byEmail = new Map(S.leads.filter(l => l.email).map(l => [String(l.email).trim().toLowerCase(), l]));
+  const msgs = S.mail.msgs;
+  $modal.innerHTML = `
+  <div class="overlay"><section class="dialog" role="dialog" aria-modal="true" aria-label="Posteingang">
+    <div class="dhead"><div><span class="over">Gmail · ungelesen</span><h2>✉️ ${S.mail.unread} neue Mail${S.mail.unread === 1 ? "" : "s"}</h2></div>
+      <button class="hotbtn" data-cm="open-inbox">In Gmail öffnen ↗</button></div>
+    <div class="dbody" style="gap:10px">
+      ${S.mail.err ? `<div class="err">${esc(S.mail.err)}</div>` : ""}
+      ${msgs.length ? msgs.map(m => { const l = byEmail.get(m.email); return `
+        <div class="pcard ${l ? "hotb" : ""}" style="flex-direction:row;gap:12px;align-items:center">
+          <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:3px">
+            <strong>${l ? `📩 ${esc(l.name)}` : esc(m.from)}</strong>
+            <span style="font-weight:600;font-size:14px">${esc(m.subject || "(ohne Betreff)")}</span>
+            <span class="meta" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(m.snippet)}</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0">
+            ${l ? `<button class="mini" data-cm="lead-from-mail" data-id="${l.id}">Lead</button>` : ""}
+            <button class="mini pri" data-cm="open-thread" data-t="${esc(m.threadId)}">Öffnen ↗</button>
+          </div>
+        </div>`; }).join("") : `<span class="meta">Alles gelesen 🎉</span>`}
+    </div>
+    <div class="dfoot"><span class="meta">Aktualisiert sich alle 2 Minuten</span><button class="btn" data-cm="close">Schließen</button></div>
+  </section></div>`;
+}
+
+function openCompose(id, emailOverride, tplId) {
+  const l = leadById(id); if (!l) return;
+  if (!G.gmailConfigured()) return toast("Gmail ist noch nicht eingerichtet (config.js).");
+  const to = emailOverride || l.email || "";
+  const pkgName = PACKAGES.find(p => p.id === l.package)?.name || "";
+  const defTpl = tplId || (l.status === "angebot" ? "nachfassen" : "angebot");
+  const tpl = EMAIL_TEMPLATES.find(t => t.id === defTpl) || EMAIL_TEMPLATES[0];
+  const filled = G.fillTemplate(tpl, l, SENDER_NAME || nameOf(me()), pkgName);
+  $modal.innerHTML = `
+  <div class="overlay"><section class="dialog" role="dialog" aria-modal="true" aria-label="Mail schreiben">
+    <div class="dhead"><div style="display:flex;flex-direction:column;gap:4px"><span class="over">Mail über Gmail · an genau einen Empfänger</span><h2>✉️ ${esc(l.name)}</h2></div></div>
+    <div class="dbody">
+      <div class="grid2">
+        <label class="lbl">An<input class="in" id="m_to" type="email" value="${esc(to)}"></label>
+        <label class="lbl">Vorlage<select class="in" id="m_tpl">${EMAIL_TEMPLATES.map(t => `<option value="${t.id}" ${t.id === tpl.id ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select></label>
+      </div>
+      <label class="lbl">Betreff<input class="in" id="m_subject" value="${esc(filled.subject)}"></label>
+      <label class="lbl">Nachricht<textarea class="in" id="m_body" rows="12" style="resize:vertical;line-height:1.5">${esc(filled.body)}</textarea></label>
+      <label class="lbl">Anhänge (Angebot-PDF, Entwürfe)<input class="in" id="m_files" type="file" multiple accept=".pdf,.png,.jpg,.jpeg"></label>
+      <label style="display:flex;gap:8px;align-items:center;font-size:14px;font-weight:600"><input type="checkbox" id="m_offer" ${tpl.markOffer ? "checked" : ""} style="width:18px;height:18px;accent-color:#1D4ED8"> Lead auf „Angebot verschickt“ setzen</label>
+      <div id="m_err" class="err"></div>
+    </div>
+    <div class="dfoot">
+      <span class="meta">Absender: colben.media@gmail.com ${G.gmailConnected() ? "· ✅ verbunden" : "· wird beim Senden verbunden"}</span>
+      <div style="display:flex;gap:10px;align-items:center"><button class="linkbtn" data-cm="close">Abbrechen</button><button class="btn pri big" data-cm="send-mail" data-id="${id}">✉️ Jetzt senden</button></div>
+    </div>
+  </section></div>`;
+  document.getElementById("m_tpl").addEventListener("change", e => {
+    const t = EMAIL_TEMPLATES.find(x => x.id === e.target.value); if (!t) return;
+    const f = G.fillTemplate(t, l, SENDER_NAME || nameOf(me()), pkgName);
+    document.getElementById("m_subject").value = f.subject;
+    document.getElementById("m_body").value = f.body;
+    document.getElementById("m_offer").checked = !!t.markOffer;
+  });
+}
+
+async function sendMail(id) {
+  const l = leadById(id); if (!l) return;
+  const v = k => document.getElementById(k).value;
+  const err = document.getElementById("m_err"); err.textContent = "";
+  const to = v("m_to").trim(), subject = v("m_subject").trim(), body = v("m_body");
+  if (!G.isSingleEmail(to)) { err.textContent = "Bitte genau eine gültige E-Mail-Adresse."; return; }
+  if (!subject) { err.textContent = "Betreff fehlt."; return; }
+  const files = [...document.getElementById("m_files").files];
+  const total = files.reduce((s, f) => s + f.size, 0);
+  if (total > 20 * 1024 * 1024) { err.textContent = "Anhänge zu groß (max. 20 MB)."; return; }
+  const markOffer = document.getElementById("m_offer").checked;
+  const btn = $modal.querySelector("[data-cm=send-mail]"); btn.disabled = true; btn.textContent = "Sendet …";
+  try {
+    if (!G.gmailConnected()) await G.connect();
+    const attachments = await Promise.all(files.map(async f => ({ name: f.name, type: f.type, bytes: new Uint8Array(await f.arrayBuffer()) })));
+    await G.send({ to, fromName: "ColbenMedia", subject, body, attachments });
+  } catch (e) { btn.disabled = false; btn.textContent = "✉️ Jetzt senden"; err.textContent = e.message; return; }
+  const t = now();
+  const log = [...(l.mailLog || []), { at: t, by: me(), to, subject, files: files.map(f => f.name).join(", ") }].slice(-30);
+  const data = { email: to, mailLog: log, lastEmailAt: t };
+  if (markOffer && l.status !== "gewonnen") Object.assign(data, { status: "angebot", offerSentAt: l.offerSentAt || t, offerBy: l.offerBy || me(), followUp: l.followUp && !l.callbackDone ? l.followUp : startOfDay(t) + 3 * DAY + 10 * 3600000, callbackDone: false });
+  closeModal();
+  await setLead(id, data, markOffer ? "Angebot raus 🔥 Rückruf in 3 Tagen eingeplant" : "Mail gesendet ✉️");
+  render();
 }
 
 // ---------- Events ----------
@@ -604,6 +825,9 @@ document.addEventListener("click", e => {
     case "offer": setLead(id, { status: "angebot", offerSentAt: now(), offerBy: me() }, "Angebot raus 🔥"); break;
     case "win": setLead(id, { status: "gewonnen", wonAt: now(), followUp: null, callbackDone: true }, "GEWONNEN 🎉🎉🎉"); break;
     case "lose": openLoseModal(id); break;
+    case "compose": openCompose(id); break;
+    case "gmail-connect": gmailConnect(); break;
+    case "inbox": openInbox(); break;
     case "do-import": doImport(); break;
     case "cancel-import": S.importData = null; render(); break;
     case "logout": if (S.active) return toast("Erst den Anruf auswerten."); signOut(auth); break;
@@ -622,6 +846,7 @@ document.addEventListener("input", e => {
 function onModal(c) {
   switch (c.dataset.cm) {
     case "reached": CM.reached = c.dataset.v; updateCM(); break;
+    case "quick": applyQuick(c); break;
     case "outcome": {
       const wasNeg = CM.outcome === "kein_interesse"; CM.outcome = c.dataset.v;
       if (wasNeg !== (CM.outcome === "kein_interesse")) CM.reasons = new Set();
@@ -637,24 +862,36 @@ function onModal(c) {
     case "close": closeModal(); break;
     case "lose-save": saveLose(c.dataset.id); break;
     case "detail-save": saveDetail(c.dataset.id); break;
+    case "compose": openCompose(c.dataset.id); break;
+    case "send-mail": sendMail(c.dataset.id); break;
+    case "gmail-connect": gmailConnect(); break;
+    case "open-thread": window.open(G.threadUrl(c.dataset.t), "_blank", "noopener"); break;
+    case "open-inbox": window.open(G.inboxUrl(), "_blank", "noopener"); break;
+    case "lead-from-mail": closeModal(); openDetail(c.dataset.id); break;
   }
 }
 function confirmDiscard() {
   const b = $modal.querySelector("[data-cm=discard]");
   if (b.dataset.sure) return true;
-  b.dataset.sure = "1"; b.textContent = "Wirklich verwerfen?"; b.style.color = "#B91C1C";
+  b.dataset.sure = "1"; b.textContent = "Nochmal klicken = Anruf wird nicht gezählt"; b.classList.add("sure");
   return false;
 }
 
 document.addEventListener("keydown", e => {
   if (e.key === "Escape" && $modal.innerHTML && !S.active) closeModal();
+  const inCall = $modal.querySelector("[data-cm=save-next]");
+  if (!inCall) return;
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); saveCall(true); return; }
+  const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || "");
+  if (!typing && /^[1-4]$/.test(e.key)) {
+    CM.reached = ["erreicht", "nicht_erreicht", "mailbox", "falsche_nummer"][+e.key - 1]; updateCM();
+  }
 });
 
 // Timer
 function tick() {
   if (!S.active || S.active.endedAt) return;
-  const el = document.querySelector("[data-timer]");
-  if (el) el.textContent = fmtDur((now() - S.active.startedAt) / 1000);
+  document.querySelectorAll("[data-timer]").forEach(el => { el.textContent = fmtDur((now() - S.active.startedAt) / 1000); });
 }
 setInterval(tick, 1000);
 // Minütlich neu zeichnen (Fälligkeiten, "heute")
